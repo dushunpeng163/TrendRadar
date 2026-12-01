@@ -191,6 +191,7 @@ server {
     # 单独分析的小后端（setup_cn_api.sh 安装）。没安装时这里返回 502，页面会提示入口未开通
     location /api/ {
         proxy_pass http://127.0.0.1:${API_PORT};
+        proxy_set_header Authorization "";   # 登录密码只给 nginx 校验，不往后端传
         proxy_read_timeout 60s;
         client_max_body_size 2k;
     }

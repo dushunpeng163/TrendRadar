@@ -260,6 +260,7 @@ server {
         https_block = site.split("listen 443 ssl", 1)[1]
         self.assertEqual(site.count("location /api/"), 1)
         self.assertIn("proxy_pass http://127.0.0.1:8787;", https_block)
+        self.assertIn('proxy_set_header Authorization "";', https_block)  # 登录密码不传给后端
         self.assertLess(https_block.index("auth_basic_user_file"), https_block.index("location /api/"))
         self.assertLess(https_block.index("location /api/"), https_block.index("location / {"))
         self.assertNotIn("location /api/", site.split("listen 443 ssl", 1)[0])  # 明文端口上没有入口
@@ -297,6 +298,7 @@ server {
         template = text.split('cat > "$SITE" <<EOF', 1)[1].split("\nEOF\n", 1)[0]
         https_block = template.split("ssl default_server", 1)[1]
         self.assertIn("proxy_pass http://127.0.0.1:${API_PORT};", https_block)
+        self.assertIn('proxy_set_header Authorization "";', https_block)
         self.assertLess(https_block.index("auth_basic_user_file"), https_block.index("location /api/"))
         self.assertLess(https_block.index("location /api/"), https_block.index("location / {"))
 

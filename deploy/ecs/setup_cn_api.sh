@@ -97,6 +97,7 @@ block = (
     "    # 单独分析的小后端（setup_cn_api.sh 安装），同样在登录保护之内\n"
     "    location /api/ {\n"
     "        proxy_pass http://127.0.0.1:%s;\n"
+    "        proxy_set_header Authorization \"\";   # 登录密码只给 nginx 校验，不往后端传\n"
     "        proxy_read_timeout 60s;\n"
     "        client_max_body_size 2k;\n"
     "    }\n\n" % os.environ["API_PORT"]
