@@ -26,6 +26,7 @@ SRC="${TR_SRC:-/opt/trendradar-src}"
 WEB_ROOT="${TR_WEB_ROOT:-$DESTDIR/var/www/trendradar}"
 HTTP_PORT="${TR_HTTP_PORT:-80}"
 HTTPS_PORT="${TR_HTTPS_PORT:-443}"
+API_PORT="${TR_API_PORT:-8787}"
 ENV_FILE="$DESTDIR/etc/trendradar/private.env"
 HTPASSWD="$DESTDIR/etc/nginx/trendradar.htpasswd"
 SSL_DIR="$DESTDIR/etc/nginx/ssl"
@@ -186,6 +187,13 @@ server {
     location = /index.html { add_header Cache-Control "no-cache"; add_header X-Robots-Tag "noindex, nofollow"; }
     location = /snapshot.json { add_header Cache-Control "no-store"; add_header X-Robots-Tag "noindex, nofollow"; }
     location /assets/ { add_header Cache-Control "private, max-age=604800"; }
+
+    # 单独分析的小后端（setup_cn_api.sh 安装）。没安装时这里返回 502，页面会提示入口未开通
+    location /api/ {
+        proxy_pass http://127.0.0.1:${API_PORT};
+        proxy_read_timeout 60s;
+        client_max_body_size 2k;
+    }
 
     location / { try_files \$uri \$uri/ /index.html; }
 }

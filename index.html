@@ -276,6 +276,7 @@
     <nav class="seg scroll-x mb-4 w-full md:w-fit" id="nav">
       <button data-v="desk" class="on" onclick="setView('desk')"><i class="ph ph-squares-four"></i>自选看板</button>
       <button data-v="discover" onclick="setView('discover')"><i class="ph ph-compass"></i>选股推荐</button>
+      <button data-v="adhoc" onclick="setView('adhoc')"><i class="ph ph-crosshair"></i>单独分析</button>
       <button data-v="etf" onclick="setView('etf')"><i class="ph ph-arrows-left-right"></i>ETF轮动</button>
       <button data-v="market" onclick="setView('market')"><i class="ph ph-globe-hemisphere-east"></i>大盘复盘</button>
       <button data-v="radar" onclick="setView('radar')"><i class="ph ph-radar"></i>情报雷达</button>
@@ -348,7 +349,8 @@
     skip:    { t: "不出手",     c: "var(--skip)",  i: "ph-prohibit" },
     na:      { t: "不适用",     c: "var(--ink-3)", i: "ph-minus-circle" },
   };
-  const state = { source: "watch", risk: parseFloat(localStorage.getItem("511-risk")) || 1, openCode: null, view: "desk", act: "ALL", type: "ALL", q: "", stocks: [], discover: [], discFilter: "ALL", market: null, radar: [], quant: null, etf: null, asOf: 0, radarId: "ALL" };
+  const state = { source: "watch", risk: parseFloat(localStorage.getItem("511-risk")) || 1, openCode: null, view: "desk", act: "ALL", type: "ALL", q: "", stocks: [], discover: [], discFilter: "ALL", market: null, radar: [], quant: null, etf: null, asOf: 0, radarId: "ALL",
+    adhoc: [], adhocFails: [], ah: { runs: [], busy: null, err: "", pollErr: "", input: "", sending: false, off: false } };
 
   /* ================= Helpers ================= */
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -572,6 +574,43 @@
       };
   }
 
+  /* 同一只票的多段卡片 → 最新一轮「段数齐全」的那一组，按段号排好 */
+  function pickRun(chunks) {
+    // split into runs (gap > 15min), prefer the newest run that has every part
+    chunks.sort((a, b) => b.time - a.time);
+    const runs = []; let curRun = [];
+    chunks.forEach(c => { if (curRun.length && curRun[curRun.length - 1].time - c.time > 900) { runs.push(curRun); curRun = []; } curRun.push(c); });
+    if (curRun.length) runs.push(curRun);
+    const build = r => { const pk = {}; r.forEach(c => { if (!pk[c.n] || c.time > pk[c.n].time) pk[c.n] = c; }); return Object.values(pk).sort((a, b) => a.n - b.n); };
+    const complete = r => { const o = build(r); const m = Math.max(...o.map(c => c.mm)); return o.length >= m && o[0].n === 1; };
+    return build(runs.find(complete) || runs[0]);
+  }
+
+  /* ---- 单独分析：标题「🎯 🟡 名称 (代码)」的卡片是结果，「🎯 分析失败 (代码)」是没出结果的说明（契约：DSA scripts/analyze_one.py） ---- */
+  const ADHOC_RE = /^🎯\s*([🟢🟡🔴⚪🟠])?\s*(.+?)\s*\(([A-Za-z0-9.]+)\)(?:\s*\((\d+)\/(\d+)\))?\s*$/u;
+  const ADHOC_FAIL_RE = /^🎯\s*分析失败\s*\((\d{6})\)\s*$/u;
+  const SUMMARY_RE = /([🟢🟡🔴⚪🟠])\s*\*\*(.+?)\(([^()]+)\)\*\*[：:]\s*([^|\n]+?)\s*\|\s*评分\s*(\d+)\s*\|\s*([^\n]+)/u;
+  function parseAdhoc(messages) {
+    const byCode = {}, failAt = {};
+    messages.forEach(x => {
+      const t = x.title || "", f = t.match(ADHOC_FAIL_RE);
+      if (f) { if (!failAt[f[1]] || x.time > failAt[f[1]].ts) failAt[f[1]] = { code: f[1], ts: x.time, why: (x.message || "").trim() }; return; }
+      const m = t.match(ADHOC_RE); if (!m) return;
+      (byCode[m[3].toUpperCase()] = byCode[m[3].toUpperCase()] || []).push({ time: x.time, n: +(m[4] || 1), mm: +(m[5] || 1), emoji: m[1] || "", name: m[2].trim(), code: m[3], msg: x.message || "" });
+    });
+    const list = [];
+    Object.values(byCode).forEach(chunks => {
+      const ordered = pickRun(chunks), ts = Math.max(...ordered.map(c => c.time)), sec = ordered.map(c => c.msg).join("\n"), head = ordered[0];
+      const m = SUMMARY_RE.exec(sec), sm = m ? { emoji: m[1], name: m[2].trim(), advice: m[4].trim(), score: +m[5], trend: m[6].trim() } : {};
+      const s = buildStock(head, sec, sm, ts);
+      if (Number.isFinite(s.price) && s.price > 0) list.push(s);
+      else if (!failAt[head.code] || failAt[head.code].ts < ts) failAt[head.code] = { code: head.code, ts, why: "报告已经生成，但页面没能从里面读出价格，可能是报告格式变了。" };
+    });
+    // 同一只票：比最新结果还新的失败说明才显示（之前失败、后来重跑成功的不再提）
+    const fails = Object.values(failAt).filter(f => !list.some(s => s.code === f.code && s.ts >= f.ts)).sort((a, b) => b.ts - a.ts);
+    return { list: list.sort((a, b) => b.ts - a.ts), fails };
+  }
+
   function parseStocks(messages) {
     // summary
     const summary = {};
@@ -588,15 +627,7 @@
     });
     const list = [];
     Object.entries(byCode).forEach(([ukey, chunks]) => {
-      // split into runs (gap > 15min), prefer the newest run that has every part
-      chunks.sort((a, b) => b.time - a.time);
-      const runs = []; let curRun = [];
-      chunks.forEach(c => { if (curRun.length && curRun[curRun.length - 1].time - c.time > 900) { runs.push(curRun); curRun = []; } curRun.push(c); });
-      if (curRun.length) runs.push(curRun);
-      const build = r => { const pk = {}; r.forEach(c => { if (!pk[c.n] || c.time > pk[c.n].time) pk[c.n] = c; }); return Object.values(pk).sort((a, b) => a.n - b.n); };
-      const complete = r => { const o = build(r); const m = Math.max(...o.map(c => c.mm)); return o.length >= m && o[0].n === 1; };
-      const chosen = runs.find(complete) || runs[0];
-      const ordered = build(chosen);
+      const ordered = pickRun(chunks);
       const latest = Math.max(...ordered.map(c => c.time));
       const sec = ordered.map(c => c.msg).join("\n");
       const head = ordered[0];
@@ -779,13 +810,15 @@
     const rd = parseRadar(messages); if (rd) { state.radar = rd.domains; state.radarTs = rd.ts; touched = true; }
     const qt = parseQuant(messages); if (qt) { state.quant = qt; touched = true; }
     const etf = parseEtfRotation(messages); if (etf) { state.etf = etf; touched = true; }
+    // 单独分析的结果只在服务器保留 3 天，过期就从列表里消失，所以每次都以最新数据为准
+    const ah = parseAdhoc(messages); if (ah.list.length || ah.fails.length || state.adhoc.length || state.adhocFails.length) { state.adhoc = ah.list; state.adhocFails = ah.fails; touched = true; }
     if (touched && persist) {
-      try { localStorage.setItem(CACHE_KEY, JSON.stringify({ stocks: state.stocks, discover: state.discover, discTs: state.discTs, discEmpty: state.discEmpty || null, market: state.market, radar: state.radar, radarTs: state.radarTs, quant: state.quant, etf: state.etf, asOf: state.asOf })); } catch (e) {}
+      try { localStorage.setItem(CACHE_KEY, JSON.stringify({ stocks: state.stocks, discover: state.discover, discTs: state.discTs, discEmpty: state.discEmpty || null, market: state.market, radar: state.radar, radarTs: state.radarTs, quant: state.quant, etf: state.etf, asOf: state.asOf, adhoc: state.adhoc, adhocFails: state.adhocFails })); } catch (e) {}
     }
     return touched;
   }
   function loadCache() {
-    try { const c = JSON.parse(localStorage.getItem(CACHE_KEY) || "null"); if (c) { Object.assign(state, { discover: c.discover || [], discTs: c.discTs, discEmpty: c.discEmpty || null, stocks: (c.stocks || []).filter(s => Number.isFinite(s.price) && s.price > 0), market: c.market || null, radar: c.radar || [], radarTs: c.radarTs, quant: c.quant || null, etf: validEtfRotation(c.etf) ? c.etf : null, asOf: c.asOf || 0 }); return true; } } catch (e) {}
+    try { const c = JSON.parse(localStorage.getItem(CACHE_KEY) || "null"); if (c) { Object.assign(state, { discover: c.discover || [], discTs: c.discTs, discEmpty: c.discEmpty || null, stocks: (c.stocks || []).filter(s => Number.isFinite(s.price) && s.price > 0), market: c.market || null, radar: c.radar || [], radarTs: c.radarTs, quant: c.quant || null, etf: validEtfRotation(c.etf) ? c.etf : null, asOf: c.asOf || 0, adhoc: (c.adhoc || []).filter(s => Number.isFinite(s.price) && s.price > 0), adhocFails: c.adhocFails || [] }); return true; } } catch (e) {}
     return false;
   }
   async function loadAll(manual) {
@@ -955,7 +988,8 @@
   const scoreHtml = s => s.score == null ? `<span class="text-i3">—</span>` : `<div class="flex items-center gap-2 justify-end"><span class="num text-[13px] font-semibold w-9 text-right">${Number.isInteger(s.score) ? s.score : s.score.toFixed(1)}</span><div class="bar w-14"><span style="width:${s.score}%"></span></div></div>`;
 
   const isDisc = () => state.source === "discover";
-  const cur = () => (isDisc() ? state.discover : state.stocks);
+  const isAdhoc = () => state.source === "adhoc";
+  const cur = () => (isAdhoc() ? state.adhoc : isDisc() ? state.discover : state.stocks);
   const ACT = { ok: { l: "可以出手", c: "var(--ok)", i: "ph-check-circle" }, wait: { l: "等回踩", c: "var(--wait)", i: "ph-hourglass-medium" }, watch: { l: "观察", c: "var(--weak)", i: "ph-eye" }, weak: { l: "小仓 / 观望", c: "var(--weak)", i: "ph-warning" }, expired: { l: "已失效", c: "var(--ink-3)", i: "ph-clock-countdown" }, skip: { l: "不出手", c: "var(--skip)", i: "ph-prohibit" }, na: { l: "不适用", c: "var(--ink-3)", i: "ph-minus-circle" } };
   /* AI 结论与量化状态是否打架：打架时两边都要让用户看到 */
   function conflict(s) {
@@ -1089,7 +1123,7 @@
   function renderToday() {
     const el = document.getElementById("today"), list = state.stocks;
     const rh = document.getElementById("rhythm");
-    if (isDisc() || !list.length || !state.asOf) { el.classList.add("hidden"); el.innerHTML = ""; rh.innerHTML = ""; return; }
+    if (isDisc() || isAdhoc() || !list.length || !state.asOf) { el.classList.add("hidden"); el.innerHTML = ""; rh.innerHTML = ""; return; }
     el.classList.remove("hidden");
     const now = Date.now() / 1000, as = state.asOf, fresh = bjKey(as) === bjKey(now);
     const buy = list.filter(s => effAdvice(s) === "BUY").length, red = list.filter(s => effAdvice(s) === "REDUCE").length, rest = list.length - buy - red;
@@ -1115,8 +1149,87 @@
     document.getElementById("strip").innerHTML = `<div class="flex flex-wrap gap-1.5">${FILTERS.map(g => { const n = all.filter(g.f).length; return `<button class="pill lg tap ${state.act === g.k ? "on" : ""} ${n ? "" : "zero"}" onclick="state.act='${g.k}';renderDesk()">${g.l} <b>${n}</b></button>`; }).join("")}<span class="flex-1"></span>${mkBtn}</div>`;
   }
 
+  /* ---------- 单独分析：输入代码 → 服务器触发一次完整分析（./api/analyze）→ 结果回到这个页签 ---------- */
+  const AH_OFF = "这个入口还没在服务器上开通。在服务器上运行一次：sudo bash /opt/trendradar-src/deploy/ecs/setup_cn_api.sh";
+  const ahMin = sec => Math.max(1, Math.round(sec / 60));
+  /* 每行名称旁的分析时间：今天的只写时刻，其它日子写日期（完整时间在详情最下面） */
+  const ahWhen = s => { const t = fmtTs(s.ts), today = new Date(s.ts * 1000).toDateString() === new Date().toDateString(); return `<span class="chip ml-1.5" style="--c:var(--ink-3)" title="${t} 分析">${today ? t.slice(6) : t.slice(0, 5)}</span>`; };
+  /* 每只代码最近一次任务现在到哪一步了。wait = 还在排队或分析；sync = 跑完了，结果还没同步到页面；bad = 没有结果 */
+  function adhocLines() {
+    const a = state.ah, now = Date.now() / 1000, lines = [], seen = new Set();
+    const got = (code, since) => state.adhoc.some(s => s.code === code && s.ts >= since) || state.adhocFails.some(f => f.code === code && f.ts >= since);
+    a.runs.forEach(r => {
+      if (seen.has(r.code)) return; seen.add(r.code);
+      if (r.state === "queued") lines.push({ k: "wait", t: `${r.code} 排队中，已等 ${ahMin(now - r.created)} 分钟${a.busy ? `。服务器正在跑「${a.busy}」，排在它后面` : ""}` });
+      else if (r.state === "running") lines.push({ k: "wait", t: `${r.code} 分析中，提交后已过 ${ahMin(now - r.created)} 分钟` });
+      else if (got(r.code, r.created - 60)) return;
+      else if (r.state === "done" && now - r.updated < 600) lines.push({ k: "sync", t: `${r.code} 分析完成，结果正在同步到页面（最多 2 分钟）` });
+      else if (r.state === "done" && now - r.updated < 3600) lines.push({ k: "bad", t: `${r.code} 的任务在 ${fmtTs(r.updated).slice(6)} 结束了，但页面没有收到结果。点右上角刷新；还是没有就再分析一次。` });
+      else if (r.state === "failed" && now - r.updated < 6 * 3600) lines.push({ k: "bad", t: `${r.code} 的任务在 ${fmtTs(r.updated).slice(6)} 没跑成，没有结果。可以再点一次分析。` });
+    });
+    return lines;
+  }
+  function renderAdhocStatus() {
+    const el = document.getElementById("ah-status"); if (!el) return;
+    const a = state.ah, line = (icon, color, t) => `<div class="flex items-start gap-2 text-[13px] leading-relaxed mt-2" style="color:${color}"><i class="ph ${icon} text-[15px] shrink-0 mt-[3px]"></i><span class="min-w-0" style="overflow-wrap:anywhere">${esc(t)}</span></div>`;
+    const parts = [];
+    if (a.off) parts.push(line("ph-warning", "var(--a-reduce)", AH_OFF));
+    if (a.err) parts.push(line("ph-warning", "var(--a-reduce)", a.err));
+    if (a.pollErr && !a.off) parts.push(line("ph-warning", "var(--a-reduce)", a.pollErr));
+    adhocLines().forEach(l => parts.push(l.k === "bad" ? line("ph-warning", "var(--a-reduce)", l.t) : line("ph-spinner animate-spin", "var(--ink-1)", l.t)));
+    state.adhocFails.forEach(f => parts.push(line("ph-x-circle", "var(--ink-2)", `${f.code}（${fmtTs(f.ts)}）：${f.why}`)));
+    el.innerHTML = parts.join("");
+  }
+  function renderAdhocForm(el) {
+    const a = state.ah, focused = document.activeElement && document.activeElement.id === "ah-code";
+    el.innerHTML = `<div class="flex items-start gap-3"><div class="w-9 h-9 rounded-[11px] bg-s2 flex items-center justify-center shrink-0"><i class="ph-bold ph-crosshair text-[18px]"></i></div>
+      <div class="min-w-0 flex-1"><div class="text-[14px] font-semibold">输入代码，单独分析一只</div>
+      <div class="text-[12px] text-i2 mt-1 leading-relaxed">和自选用同一套完整分析，支持沪深京的股票和 ETF（6 位数字代码）。从点下去到出结果大约 5～10 分钟，结果在这里保留 3 天。盘中分析用的是当时的最新价。</div>
+      <form class="flex gap-2 mt-3" onsubmit="adhocSubmit(event)">
+        <input id="ah-code" class="search" style="padding-left:12px;max-width:220px" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="例如 600519" aria-label="股票代码" value="${esc(a.input)}" oninput="state.ah.input=this.value.trim()" />
+        <button type="submit" id="ah-go" class="pill lg on tap" style="height:44px"${a.sending ? " disabled" : ""}>${a.sending ? "提交中…" : "分析"}</button>
+      </form>
+      <div id="ah-status"></div></div></div>`;
+    if (focused) { const i = document.getElementById("ah-code"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+    renderAdhocStatus();
+  }
+  let ahTimer = null, ahSnapAt = 0;
+  async function adhocPoll() {
+    clearTimeout(ahTimer); ahTimer = null;
+    const a = state.ah;
+    if (document.hidden) { ahTimer = setTimeout(adhocPoll, 15000); return; }
+    try {
+      const r = await fetch("./api/analyze/status", { cache: "no-store" }), data = await r.json().catch(() => null);
+      if (!data || typeof data.ok !== "boolean") { a.off = true; a.runs = []; }          // 拿到的不是接口的回答：转发没配，或后端没在运行
+      else if (!data.ok) { a.off = false; a.pollErr = data.error || "进度暂时查不到。"; }
+      else { a.off = false; a.pollErr = ""; a.runs = data.runs || []; a.busy = data.busy || null; }
+    } catch (e) { a.pollErr = "连不上服务器，进度暂时查不到。"; }
+    const lines = adhocLines();
+    // 任务跑完后，服务器最多 2 分钟把结果合并进 snapshot.json：这期间每 25 秒重新读一次数据，读到了这一行就消失
+    if (lines.some(l => l.k === "sync") && Date.now() - ahSnapAt > 25000) { ahSnapAt = Date.now(); loadAll(); }
+    else if (isAdhoc()) renderAdhocStatus();
+    if (!a.off && lines.some(l => l.k !== "bad")) ahTimer = setTimeout(adhocPoll, 15000);   // 只在还有任务没出结果时接着查
+  }
+  async function adhocSubmit(ev) {
+    ev.preventDefault();
+    const a = state.ah, code = (document.getElementById("ah-code").value || "").trim();
+    if (a.sending) return;
+    if (!/^\d{6}$/.test(code)) { a.err = "请输入 6 位数字的股票或 ETF 代码，例如 600519。"; renderAdhocStatus(); return; }
+    a.sending = true; a.err = ""; renderBanner();
+    try {
+      const r = await fetch("./api/analyze", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json", "X-Requested-With": "511" }, body: JSON.stringify({ code }) });
+      const data = await r.json().catch(() => null);
+      if (!data || typeof data.ok !== "boolean") a.off = true;
+      else if (!data.ok) { a.off = false; a.err = data.error || "没有提交成功。"; }
+      else { a.off = false; a.input = ""; }
+    } catch (e) { a.err = "连不上服务器，没有提交成功。"; }
+    a.sending = false; renderBanner();
+    if (!a.off) adhocPoll();
+  }
+
   function renderBanner() {
     const el = document.getElementById("src-banner");
+    if (isAdhoc()) { el.classList.remove("hidden"); renderAdhocForm(el); return; }
     if (!isDisc()) { el.classList.add("hidden"); return; }
     el.classList.remove("hidden");
     const strategies = [...new Set(state.discover.flatMap(s => s.disc.hits))];
@@ -1126,6 +1239,7 @@
   }
   function renderQuantBanner() {
     const el = document.getElementById("quant-banner"), q = state.quant;
+    if (isAdhoc()) { el.classList.add("hidden"); return; }
     if (!q) {
       if (state.stocks.length) { el.classList.remove("hidden"); el.innerHTML = `<div class="flex items-center gap-2 text-[12px] text-i3"><i class="ph ph-robot text-[15px]"></i>暂时没有 Qlib Top3 信号（服务器只保留最近 3 天的消息）</div>`; }
       else el.classList.add("hidden");
@@ -1146,13 +1260,16 @@
     renderToday(); renderQuantBanner(); renderBanner(); renderStrip(all);
     document.getElementById("foot-note").textContent = FOOT;
     const mx = document.getElementById("matrix"), lg = document.getElementById("legend");
-    const list = sortedList(base.filter((FILTERS.find(g => g.k === state.act) || FILTERS[0]).f));
+    const picked = base.filter((FILTERS.find(g => g.k === state.act) || FILTERS[0]).f);
+    const list = isAdhoc() ? [...picked].sort((a, b) => b.ts - a.ts) : sortedList(picked);   // 单独分析：最新分析的排最前
     lg.innerHTML = list.length ? `<span>${glyph(1, "偏多")}偏多</span><span>${glyph(-1, "偏空")}偏空</span><span>${glyph(0, "中性")}中性</span><span>${glyph(null, "没数据")}没数据</span>` : "";
 
     if (!all.length) {
       const none = isDisc() && state.discEmpty;
       const noneDay = none && new Date(state.discTs * 1000).toDateString() === new Date().toDateString() ? "今天" : discMissed() ? "最近一次成功的扫描" : "最近一次扫描";
-      mx.innerHTML = none
+      mx.innerHTML = isAdhoc()
+        ? `<div class="card p-8 text-center text-i2 text-[14px] leading-relaxed"><i class="ph ph-crosshair text-[28px] text-i3"></i><div class="mt-3 font-medium text-i1">还没有单独分析的结果</div><div class="mt-1">在上面输入代码，点「分析」。结果出来后会列在这里。</div></div>`
+        : none
         ? `<div class="card p-8 text-center text-i2 text-[14px] leading-relaxed"><i class="ph ph-prohibit text-[28px] text-i3"></i><div class="mt-3 font-medium text-i1">${noneDay}没有合格候选</div><div class="mt-1 num">${fmtTs(state.discTs)} 扫描</div>${none.funnel ? `<div class="mt-3">${esc(none.funnel)}</div>` : ""}${none.why ? `<div class="mt-1">${esc(none.why)}</div>` : ""}</div>`
         : isDisc()
         ? `<div class="card p-8 text-center text-i2 text-[14px] leading-relaxed"><i class="ph ph-compass text-[28px] text-i3"></i><div class="mt-3 font-medium text-i1">还没有选股结果</div><div class="mt-1">到 DSA 仓库的 Actions 里运行「选股发现」，约 10 分钟后候选会出现在这里。</div></div>`
@@ -1166,7 +1283,7 @@
       const e = effAdvice(s), j = judges(s), tips = judgeTips(s), hot = isMove(s), hits = s.disc && s.disc.hits.length ? s.disc.hits.join(" + ") : "";
       const note = [hits ? "命中 " + hits : "", noteOf(s)].filter(Boolean).join("。"), talk = note && (hot || clash(s) || hits);
       return `<div class="mx-r ${hot ? "hot " + VERD[e][1] : ""}"><button type="button" class="mx-b tap" onclick="openDrawer('${s.code}')">
-        <span class="mx-who"><b>${esc(s.name)}${staleTag(s)}</b><i class="num"><span class="mx-cd">${esc(s.code)}，${typeLbl(s)}${Number.isFinite(s.score) ? `，评分 ${s.score}` : ""}</span><span class="mx-pm">${fp(s.price)} <span class="${dirCls(s.chg)}">${pct(s.chg, 2)}</span></span></i></span>
+        <span class="mx-who"><b>${esc(s.name)}${isAdhoc() ? ahWhen(s) : staleTag(s)}</b><i class="num"><span class="mx-cd">${esc(s.code)}，${typeLbl(s)}${Number.isFinite(s.score) ? `，评分 ${s.score}` : ""}</span><span class="mx-pm">${fp(s.price)} <span class="${dirCls(s.chg)}">${pct(s.chg, 2)}</span></span></i></span>
         <span class="mx-w mx-price num">${fp(s.price)}<span class="${dirCls(s.chg)}">${pct(s.chg, 2)}</span></span>
         <span class="mx-c">${glyph(j[0], tips[0])}</span><span class="mx-c">${glyph(j[1], tips[1])}</span><span class="mx-c">${glyph(j[2], tips[2])}</span>
         <span class="mx-v ${VERD[e][1]}">${VERD[e][0]}</span>
@@ -1288,7 +1405,8 @@
     </section>`;
   }
   function openDrawer(code) {
-    const s = state.stocks.find(x => x.code === code) || state.discover.find(x => x.code === code); if (!s) return;
+    // 同一只票可能既在自选里、又被单独分析过：先在当前页签的列表里找
+    const s = [cur(), state.stocks, state.discover, state.adhoc].map(l => l.find(x => x.code === code)).find(Boolean); if (!s) return;
     const p = s.plan, sec = (t, body) => `<section class="px-5 pt-5"><div class="lbl mb-2.5">${t}</div>${body}</section>`;
     document.getElementById("drawer-body").innerHTML = `
       <div class="px-5 pt-4 pb-4 sticky top-0 z-10" style="background:var(--bg-0);border-bottom:1px solid var(--line)">
@@ -1458,11 +1576,12 @@
   /* ---------- Shell ---------- */
   function setView(v) {
     state.view = v;
-    const page = v === "discover" ? "desk" : v;
-    if (v === "desk" || v === "discover") {
-      const next = v === "discover" ? "discover" : "watch";
+    const page = v === "discover" || v === "adhoc" ? "desk" : v;
+    if (page === "desk") {
+      const next = v === "desk" ? "watch" : v;
       if (state.source !== next) { state.source = next; state.act = "ALL"; state.q = ""; document.getElementById("q").value = ""; renderDesk(); }
     }
+    if (v === "adhoc") adhocPoll();
     document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.v === v));
     ["desk", "etf", "market", "radar"].forEach(k => document.getElementById("view-" + k).classList.toggle("hidden", k !== page));
     window.scrollTo({ top: 0 });
@@ -1477,7 +1596,7 @@
     renderDesk(); renderEtf(); renderMarket(); renderRadar();
     if (!state.hashDone && location.hash.length > 1) {
       const c = decodeURIComponent(location.hash.slice(1));
-      if (c === "market" || c === "radar" || c === "discover" || c === "etf") { state.hashDone = true; setView(c); }
+      if (c === "market" || c === "radar" || c === "discover" || c === "etf" || c === "adhoc") { state.hashDone = true; setView(c); }
       else if (state.stocks.length) { state.hashDone = true; if (state.stocks.some(s => s.code === c)) openDrawer(c); }
     }
   }
