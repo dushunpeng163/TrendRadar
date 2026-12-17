@@ -782,7 +782,20 @@
       mom12: num1(cell(r, "12月动量")), status: cell(r, "操作") || cell(r, "状态"),
     })).filter(r => r.code) : [];
     const oos = text.match(/样本外\*\*[:：]\s*年化\s*([+-]?[\d.]+)%\s*\/\s*最大回撤\s*([+-]?[\d.]+)%\s*\/\s*沪深300年化\s*([+-]?[\d.]+)%/);
+    /* 模拟账户和历史回撤是后加的：旧卡片和旧缓存里没有，取不到就是 null / []，渲染时跳过 */
+    const paperLine = grab(text, /模拟账户\*\*[:：]\s*([^\n]+)/);
+    const pm = paperLine.match(/(\d{4}-\d{2}-\d{2})\s*建仓[^/]*?(\d+)\s*个交易日\s*\/\s*收益\s*([+-]?[\d.]+)%\s*\/\s*沪深300\s*([+-]?[\d.]+)%\s*\/\s*最大回撤\s*([+-]?[\d.]+)%/);
+    const paper = pm ? {
+      first: pm[1], days: +pm[2], ret: +pm[3], bench: +pm[4], dd: +pm[5],
+      held: grab(text, /模拟持仓\*\*[:：]\s*([^\n]+)/).split("/").map(s => s.trim().match(/^(.+?)\s+([\d.]+)%$/)).filter(Boolean).map(m => ({ name: m[1], weight: +m[2] })),
+    } : paperLine ? { note: paperLine } : null;
+    const isDay = s => /^\d{4}-\d{2}-\d{2}$/.test(s || "");
+    const ddTable = getTables(text).find(t => t.header[0] === "高点" && t.header.includes("跌幅"));
+    const drawdowns = ddTable ? ddTable.rows.map(r => ({ peak: r[0], trough: r[1], depth: num1(r[2]), recovered: isDay(r[3]) ? r[3] : null }))
+      .filter(d => isDay(d.peak) && isDay(d.trough) && Number.isFinite(d.depth)) : [];
+    const bm = text.match(/同期沪深300最深回撤\*\*[:：]\s*([+-]?[\d.]+)%\s*\/\s*(\d{4}-\d{2}-\d{2})\s*至\s*(\d{4}-\d{2}-\d{2})\s*\/\s*回到前高\s*(\S+)/);
     const parsed = {
+      paper, drawdowns, ddBench: bm ? { depth: +bm[1], peak: bm[2], trough: bm[3], recovered: isDay(bm[4]) ? bm[4] : null } : null,
       ts: last.time, date: grab(text, /信号日期\*\*[:：]\s*([^\n]+)/),
       gate: /模型门禁\*\*[:：]\s*通过/.test(text), state: grab(text, /当前环境\*\*[:：]\s*([^\n]+)/),
       equity: num1(grab(text, /权益仓位\*\*[:：]\s*([^\n]+)/)),
@@ -1482,6 +1495,9 @@
     const capital = Math.max(1000, Number(localStorage.getItem("511-etf-capital")) || 100000);
     const money = value => `¥${Math.round(value).toLocaleString("zh-CN")}`;
     const shade = i => [100, 62, 40, 26][Math.min(i, 3)];
+    const dds = Array.isArray(e.drawdowns) ? e.drawdowns : [], paper = e.paper || null;
+    const slowest = dds.filter(d => d.recovered).sort((a, b) => (Date.parse(b.recovered) - Date.parse(b.peak)) - (Date.parse(a.recovered) - Date.parse(a.peak)))[0];
+    const gap = (a, b) => { const d = Math.round((Date.parse(b) - Date.parse(a)) / 864e5); return d < 60 ? `${d} 天` : d < 700 ? `${Math.round(d / 30.44)} 个月` : `${(d / 365.25).toFixed(1)} 年`; };
     /* 动量图：零轴位置按这一期的数据定，左负右正 */
     const vals = e.assets.flatMap(a => [a.mom6, a.mom12]).filter(Number.isFinite);
     const lo = Math.min(-10, Math.floor(Math.min(0, ...vals) / 10) * 10), hi = Math.max(10, Math.ceil(Math.max(0, ...vals) / 10) * 10), span = hi - lo, z = -lo / span * 100;
@@ -1518,6 +1534,24 @@
         <p class="e-lead">2022 年至今的冻结样本外结果。</p>
         <div class="e-oos"><div><b>${e.oos.cagr.toFixed(1)}%</b>策略年化</div><div><b>${e.oos.dd.toFixed(1)}%</b>最大回撤</div><div><b>${e.oos.bench.toFixed(1)}%</b>沪深300年化</div></div>
         <p class="e-txt">历史结果不代表未来。2019 到 2021 年牛市阶段策略年化约 11%，明显低于沪深300。这套策略优先控制回撤，不保证每个阶段都跑赢股票指数。</p>
+      </div>` : ""}
+
+      ${dds.length ? `<div>
+        <h2 class="e-sec">跌得最深的几次</h2>
+        <p class="e-lead">把 2014 年至今连起来回测，最深的几次和还没恢复的一次。上面的最大回撤只从 2022 年算起，之前就开始跌的那一段不算在内，这里的才完整。</p>
+        ${dds.map(d => `<div class="e-op"><b><span class="num">${esc(d.peak)}</span> 到 <span class="num">${esc(d.trough)}</span></b><span class="num">${d.depth.toFixed(1)}%</span><i>跌了 ${gap(d.peak, d.trough)}，${d.recovered ? `<span class="num">${esc(d.recovered)}</span> 回到前高，从高点算起 ${gap(d.peak, d.recovered)}` : `<span class="t-warn">到现在还没回到前高</span>`}</i></div>`).join("")}
+        ${e.ddBench ? `<p class="e-txt">同期沪深300最深一次跌了 <span class="num">${Math.abs(e.ddBench.depth).toFixed(1)}%</span>（<span class="num">${esc(e.ddBench.peak)}</span> 到 <span class="num">${esc(e.ddBench.trough)}</span>），${e.ddBench.recovered ? `<span class="num">${esc(e.ddBench.recovered)}</span> 才回到前高` : "到现在还没回到前高"}。</p>` : ""}
+        ${slowest ? `<p class="e-txt">跌下去只用几个月，回到前高最久的一次用了 ${gap(slowest.peak, slowest.recovered)}。用这套策略之前，先想好这样的一段能不能拿得住。</p>` : ""}
+      </div>` : ""}
+
+      ${paper ? `<div>
+        <h2 class="e-sec">上线之后的模拟账户</h2>
+        <p class="e-lead">上面都是事后回测。这里只记规则定下来之后的：100 万元起步，按每期信号在下一个交易日开盘成交，佣金和滑点照算，上线之前的信号不补记。</p>
+        ${paper.first ? `
+        <div class="e-oos"><div><b>${pct(paper.ret, 2)}</b>累计收益</div><div><b>${pct(paper.bench, 2)}</b>同期沪深300</div><div><b>${paper.dd.toFixed(2)}%</b>最大回撤</div></div>
+        ${(paper.held || []).length ? `<p class="e-txt"><b>现在持有：</b>${paper.held.map(h => `${esc(h.name)} <span class="num">${w(h.weight)}%</span>`).join("、")}</p>` : ""}
+        <p class="e-txt"><span class="num">${esc(paper.first)}</span> 建仓，到现在 <span class="num">${paper.days}</span> 个交易日。${paper.days < 250 ? "不到一年，样本太短，只能看出执行有没有走样，说明不了策略好坏。" : ""}分红按当天再投入计算，实际到账要晚几天。</p>` : `
+        <p class="e-txt">${esc(paper.note)}。</p>`}
       </div>` : ""}
       <div class="text-[12px] text-i2 text-center num">信号更新于 ${fmtTs(e.ts)}</div>
     `;
